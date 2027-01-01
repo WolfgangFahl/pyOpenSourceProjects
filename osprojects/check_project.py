@@ -3,10 +3,11 @@
 @author: wf
 """
 
+import ast
 import os
 import sys
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
 
 from git import Repo
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
@@ -15,6 +16,8 @@ from packaging import version
 # original at ngwidgets - use redundant local copy ...
 from osprojects.editor import Editor
 from osprojects.github_api import GitHubAction, GitHubRepo
+
+BASE_CMD_DOC_URL = "https://github.com/WolfgangFahl/pybasemkit#cli-tooling"
 
 
 @dataclass
@@ -52,6 +55,7 @@ class CheckProject:
         self.requires_python = None
         self.min_python_version_minor = None
         self.max_python_version_minor = 13  # python 3.13 is max version
+        self.scripts: dict = {}
 
     @property
     def total(self) -> int:
@@ -219,6 +223,7 @@ class CheckProject:
 
     def check_pyproject_toml_vialib(self, toml_module) -> bool:
         """Check pyproject.toml using the given toml_module."""
+        self.scripts = {}
         toml_path = os.path.join(self.project_path, "pyproject.toml")
         toml_exists = self.add_path_check(toml_path)
         if toml_exists.ok:
@@ -228,9 +233,13 @@ class CheckProject:
                 "project" in toml_dict, "[project]", toml_path
             )
             if project_check.ok:
-                self.project_name = toml_dict["project"]["name"]
+                project_dict = toml_dict["project"]
+                self.project_name = project_dict["name"]
+                scripts = project_dict.get("scripts")
+                if isinstance(scripts, dict):
+                    self.scripts = scripts
                 requires_python_check = self.add_check(
-                    "requires-python" in toml_dict["project"],
+                    "requires-python" in project_dict,
                     "requires-python",
                     toml_path,
                 )
@@ -344,6 +353,158 @@ class CheckProject:
 
         return owner_match and not is_fork
 
+    @staticmethod
+    def _expr_dotted_name(node: ast.AST) -> Optional[str]:
+        """Extract a dotted identifier name from an AST Name or Attribute node.
+
+        Args:
+            node: AST expression node.
+
+        Returns:
+            Dotted identifier string, or None for other expressions.
+        """
+        parts = []
+        current = node
+        while isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            current = current.value
+        result = None
+        if isinstance(current, ast.Name):
+            parts.append(current.id)
+            parts.reverse()
+            result = ".".join(parts)
+        return result
+
+    @staticmethod
+    def _module_subclasses_base_cmd(module_path: str) -> bool:
+        """Check whether a module imports basemkit.base_cmd and subclasses
+        BaseCmd.
+
+        Args:
+            module_path: Path to the Python module file.
+
+        Returns:
+            True when basemkit.base_cmd is imported and a class lists BaseCmd
+            as a base class.
+        """
+        subclasses = False
+        with open(module_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        tree = ast.parse(source, filename=module_path)
+        base_cmd_names = set()
+        base_cmd_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.module == "basemkit.base_cmd":
+                    for alias in node.names:
+                        if alias.name == "BaseCmd":
+                            base_cmd_names.add(alias.asname or alias.name)
+                        elif alias.name == "*":
+                            base_cmd_names.add("BaseCmd")
+                elif node.module == "basemkit":
+                    for alias in node.names:
+                        if alias.name == "base_cmd":
+                            base_cmd_modules.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "basemkit.base_cmd":
+                        base_cmd_modules.add(alias.asname or alias.name)
+        has_base_cmd_import = bool(base_cmd_names or base_cmd_modules)
+        if has_base_cmd_import:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    for base in node.bases:
+                        if isinstance(base, ast.Name) and base.id in base_cmd_names:
+                            subclasses = True
+                        elif isinstance(base, ast.Attribute) and base.attr == "BaseCmd":
+                            base_prefix = CheckProject._expr_dotted_name(base.value)
+                            if base_prefix in base_cmd_modules:
+                                subclasses = True
+        return subclasses
+
+    def _resolve_module_path(self, module_name: str) -> Optional[str]:
+        """Resolve a dotted module name to a file path inside the project.
+
+        Checks both flat and src/ layouts for module files and package
+        __init__.py files.
+
+        Args:
+            module_name: Dotted Python module path (for example ``pkg.cli``).
+
+        Returns:
+            Resolved file path, or None if no matching file exists.
+        """
+        resolved = None
+        if module_name:
+            rel_path = os.path.join(*module_name.split("."))
+            candidates = [
+                os.path.join(self.project_path, f"{rel_path}.py"),
+                os.path.join(self.project_path, rel_path, "__init__.py"),
+                os.path.join(self.project_path, "src", f"{rel_path}.py"),
+                os.path.join(self.project_path, "src", rel_path, "__init__.py"),
+            ]
+            for candidate in candidates:
+                if os.path.isfile(candidate):
+                    resolved = candidate
+                    break
+        return resolved
+
+    def check_cli_entry_points(self):
+        """Verify CLI entry points in [project.scripts] subclass BaseCmd.
+
+        Projects without ``[project.scripts]`` are unaffected.
+        """
+        if not self.scripts:
+            return
+        pyproject_path = os.path.join(self.project_path, "pyproject.toml")
+        for script_name, target in self.scripts.items():
+            if not isinstance(target, str) or not target.strip():
+                self.add_check(
+                    False,
+                    msg=(
+                        f"CLI entry point '{script_name}' has invalid target "
+                        f"({target!r}) in "
+                    ),
+                    path=pyproject_path,
+                )
+                continue
+            module_name = target.split(":", 1)[0].strip()
+            module_path = self._resolve_module_path(module_name)
+            if module_path is None:
+                self.add_check(
+                    False,
+                    msg=(
+                        f"CLI entry point '{script_name}' ({target}) module not "
+                        f"found (see {BASE_CMD_DOC_URL}) in "
+                    ),
+                    path=pyproject_path,
+                )
+                continue
+            try:
+                ok = self._module_subclasses_base_cmd(module_path)
+            except (OSError, SyntaxError) as ex:
+                self.add_check(
+                    False,
+                    msg=(
+                        f"CLI entry point '{script_name}' ({target}) could not "
+                        f"be parsed ({ex}) in "
+                    ),
+                    path=module_path,
+                )
+                continue
+            if ok:
+                msg = (
+                    f"CLI entry point '{script_name}' ({target}) subclasses "
+                    f"BaseCmd in "
+                )
+            else:
+                msg = (
+                    f"CLI entry point '{script_name}' ({target}) does not "
+                    f"subclass basemkit.base_cmd.BaseCmd "
+                    f"(see {BASE_CMD_DOC_URL}) in "
+                )
+            self.add_check(ok, msg=msg, path=module_path)
+
     def check(self, title: str):
         """Check the given project and print results."""
         self.check_local()
@@ -352,6 +513,7 @@ class CheckProject:
             self.check_workflows()
             self.check_readme()
             self.check_scripts()
+            self.check_cli_entry_points()
 
         # ok_count=len(ok_checks)
         failed_count = len(self.failed_checks)
